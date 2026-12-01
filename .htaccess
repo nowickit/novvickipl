@@ -1,0 +1,17 @@
+# Własne reguły dla novvicki.pl. Zastępują reguły z .htaccess w katalogu domowym hostingu
+# (tam jest przekierowanie wszystkiego do /index.php, którego ta strona nie ma, co dawało 500).
+
+# HTTP -> HTTPS
+RewriteEngine On
+RewriteCond %{HTTPS} off
+RewriteCond %{HTTP:X-Forwarded-Proto} !https
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+# zwykłe strony błędów zamiast tych dziedziczonych z katalogu domowego
+ErrorDocument 403 default
+ErrorDocument 404 default
+
+# pliki konfiguracyjne i metadane macOS nigdy nie są serwowane
+<FilesMatch "(\.(ini|env)$|^\._|^\.DS_Store$)">
+  Require all denied
+</FilesMatch>

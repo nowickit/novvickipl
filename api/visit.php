@@ -194,4 +194,19 @@ curl_exec($ch);
 $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
 curl_close($ch);
 
+// powiadomienie w Home Assistant (opcjonalne): te same ogólne wymiary, bez IP.
+// Adres webhooka (ha_webhook_url) jest w novvicki.ini, bo id webhooka działa jak hasło.
+if (!empty($config['ha_webhook_url'])) {
+    $ha = curl_init($config['ha_webhook_url']);
+    curl_setopt_array($ha, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => json_encode($dimensions),
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 4,
+    ]);
+    curl_exec($ha);
+    curl_close($ha);
+}
+
 http_response_code($status >= 200 && $status < 300 ? 204 : 502);

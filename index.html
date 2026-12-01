@@ -75,7 +75,7 @@
 <body>
 <main>
   <h1>Tomek Novvicki<span class="cursor" aria-hidden="true"></span></h1>
-  <p>// signal received</p>
+  <p id="signal">// signal received</p>
   <img class="mail" src="c.png" width="179" height="20" alt="">
 </main>
 <script>
@@ -95,6 +95,15 @@
       navigator.sendBeacon("/api/visit.php?" + q);
     }
   } catch (e) {}
+  // łączna liczba sesji ze Splunka (api/count.php trzyma ją w cache przez minutę)
+  fetch("/api/count.php")
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d || !d.sessions) return;
+      document.getElementById("signal").textContent =
+        "// " + String(d.sessions).padStart(4, "0") + " signals received";
+    })
+    .catch(function () {});
 </script>
 </body>
 </html>

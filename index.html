@@ -43,10 +43,14 @@
     margin: 0 -0.35em 0 0;
     white-space: nowrap;
   }
-  .k {
-    color: var(--accent);
-    letter-spacing: -0.12em;
-    margin: 0 0.47em 0 -0.1em;
+  /* K jako |< : kreska rysowana w CSS na wysokość wielkich liter (znak | jest za wysoki) */
+  .k { letter-spacing: 0; margin-right: 0.35em; }
+  .k i {
+    display: inline-block;
+    width: max(0.085em, 2px);
+    height: 0.7em;
+    margin-left: 0.25em;
+    background: currentColor;
   }
   .cursor {
     display: inline-block;
@@ -79,7 +83,7 @@
 </head>
 <body>
 <main>
-  <h1 aria-label="Tomek Novvicki"><span aria-hidden="true">Tomek Novvic<span class="k">|&lt;</span>i</span><span class="cursor" aria-hidden="true"></span></h1>
+  <h1 aria-label="Tomek Novvicki"><span aria-hidden="true">Tomek Novvic<span class="k"><i></i>&lt;</span>i</span><span class="cursor" aria-hidden="true"></span></h1>
   <p id="signal">// signal received</p>
   <img class="mail" src="c.png" width="179" height="20" alt="">
 </main>

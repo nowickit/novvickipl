@@ -2,8 +2,7 @@
 // Shared session total for all novvicki.pl sites: GET api/count.php?host=<site host>
 // Returns {"sessions": N, "since": "YYYY-MM-DD"} for the site that host belongs to.
 //
-// N = web.sessions for the site's hosts (the host dimension) + the site's old per-site metric,
-// which stopped growing when the site moved to web.sessions, so no history is lost.
+// N = web.sessions for the site's hosts (the host dimension), counted from the site's since date.
 // Same method as build_stats() in podcast-digest: Splunk computes hourly sums with a delay
 // (current hours come back empty), so full hours older than 2 hours use hourly resolution and
 // the last hours minute resolution. The border is a full hour, so nothing is counted twice.
@@ -13,12 +12,10 @@
 // in web-count.json next to web.ini (a zero is never cached). The token never reaches the browser.
 
 const SITES = [
-    'novvicki.pl' => ['hosts' => ['novvicki.pl', 'www.novvicki.pl'],
-        'legacy' => 'novvicki.sessions', 'since' => '2026-12-01'],
-    'indie-campers.novvicki.pl' => ['hosts' => ['indie-campers.novvicki.pl'],
-        'legacy' => 'indie_campers.sessions', 'since' => '2026-12-01'],
+    'novvicki.pl' => ['hosts' => ['novvicki.pl', 'www.novvicki.pl'], 'since' => '2026-12-02'],
+    'indie-campers.novvicki.pl' => ['hosts' => ['indie-campers.novvicki.pl'], 'since' => '2026-12-02'],
     'podcast-digest.novvicki.pl' => ['hosts' => ['podcast-digest.novvicki.pl', 'nowickit.github.io'],
-        'legacy' => 'samo_sedno.sessions', 'since' => '2026-11-30'],
+        'since' => '2026-12-02'],
 ];
 
 header('Content-Type: application/json');
@@ -110,7 +107,7 @@ function window_sum(string $api, string $token, string $query, int $begin, int $
     return [true, $sum];
 }
 
-$queries = ["sf_metric:\"{$site['legacy']}\""];
+$queries = [];
 foreach ($site['hosts'] as $h) {
     $queries[] = "sf_metric:\"web.sessions\" AND host:\"$h\"";
 }

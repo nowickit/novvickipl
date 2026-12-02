@@ -379,6 +379,8 @@ if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
         'visitor_hash' => $visitor_hash,
         'first_visit_today' => $first_today,
     ], fn($v) => $v !== null && $v !== '');
+    // Splunk silently drops events whose properties contain JSON booleans: send "yes"/"no"
+    $properties = array_map(fn($v) => is_bool($v) ? ($v ? 'yes' : 'no') : $v, $properties);
     post("$ingest/v2/event", $token, [[
         'category' => 'USER_DEFINED',
         'eventType' => 'web.session',

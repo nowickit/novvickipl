@@ -1,54 +1,92 @@
 <?php
-// novvicki.pl: łączna liczba sesji od stats_since, odczytana z metryki novvicki.sessions
-// w Splunk Observability Cloud. Ta sama metoda co w indie-campers i podcast-digest: Splunk liczy
-// sumy godzinowe z opóźnieniem, więc pełne godziny starsze niż 2 h idą w rozdzielczości
-// godzinowej, a ostatnie godziny w minutowej. Granica to pełna godzina, nic nie liczy się dwa razy.
+// Shared session total for all novvicki.pl sites: GET api/count.php?host=<site host>
+// Returns {"sessions": N, "since": "YYYY-MM-DD"} for the site that host belongs to.
 //
-// Wynik jest trzymany przez 1 minutę w pliku obok novvicki.ini (zera nie zapisujemy), więc
-// odsłony strony nie odpytują API Splunka. Token API (odczyt) jest w novvicki.ini i nigdy nie
-// trafia do przeglądarki.
+// N = web.sessions for the site's hosts (the host dimension) + the site's old per-site metric,
+// which stopped growing when the site moved to web.sessions, so no history is lost.
+// Same method as build_stats() in podcast-digest: Splunk computes hourly sums with a delay
+// (current hours come back empty), so full hours older than 2 hours use hourly resolution and
+// the last hours minute resolution. The border is a full hour, so nothing is counted twice.
+//
+// Config: web.ini (see visit.php): splunk_api_token, splunk_realm, and an optional
+// offset[<site host>] added to the displayed total. Results are cached for 1 minute per site
+// in web-count.json next to web.ini (a zero is never cached). The token never reaches the browser.
+
+const SITES = [
+    'novvicki.pl' => ['hosts' => ['novvicki.pl', 'www.novvicki.pl'],
+        'legacy' => 'novvicki.sessions', 'since' => '2026-12-01'],
+    'indie-campers.novvicki.pl' => ['hosts' => ['indie-campers.novvicki.pl'],
+        'legacy' => 'indie_campers.sessions', 'since' => '2026-12-01'],
+    'podcast-digest.novvicki.pl' => ['hosts' => ['podcast-digest.novvicki.pl', 'nowickit.github.io'],
+        'legacy' => 'samo_sedno.sessions', 'since' => '2026-11-30'],
+];
 
 header('Content-Type: application/json');
-header('Cache-Control: public, max-age=60');
 
-// novvicki.ini: katalog domowy nad katalogiem strony (preferowany) albo sam katalog strony
-// (.htaccess blokuje pobieranie plików .ini)
-$config_file = getenv('NOVVICKI_CONFIG') ?: '';
-if ($config_file === '') {
-    foreach ([dirname(__DIR__, 2), dirname(__DIR__, 3), dirname(__DIR__)] as $dir) {
-        if (is_readable("$dir/novvicki.ini")) {
-            $config_file = "$dir/novvicki.ini";
-            break;
-        }
+// pages on the other hosts read this file too
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+$allowed = [];
+foreach (SITES as $site) {
+    foreach ($site['hosts'] as $h) {
+        $allowed[] = "https://$h";
+    }
+}
+if (in_array($origin, $allowed, true)) {
+    header("Access-Control-Allow-Origin: $origin");
+}
+header('Vary: Origin');
+
+$host = strtolower((string) ($_GET['host'] ?? ''));
+$key = null;
+foreach (SITES as $name => $site) {
+    if (in_array($host, $site['hosts'], true)) {
+        $key = $name;
+    }
+}
+if ($key === null) {
+    http_response_code(400);
+    echo json_encode(['error' => 'unknown host']);
+    exit;
+}
+$site = SITES[$key];
+
+$config_file = '';
+foreach ([dirname(__DIR__, 2), dirname(__DIR__, 3), dirname(__DIR__)] as $dir) {
+    if (is_readable("$dir/web.ini")) {
+        $config_file = "$dir/web.ini";
+        break;
     }
 }
 $config = $config_file !== '' ? parse_ini_file($config_file) : false;
 if (!$config || empty($config['splunk_api_token'])) {
     http_response_code(503);
-    echo json_encode(['error' => $config_file === '' ? 'novvicki.ini not found'
-        : ($config === false ? 'novvicki.ini could not be parsed' : 'splunk_api_token is empty')]);
+    echo json_encode(['error' => $config_file === '' ? 'web.ini not found'
+        : ($config === false ? 'web.ini could not be parsed' : 'splunk_api_token is empty')]);
     exit;
 }
+header('Cache-Control: public, max-age=60');
 $realm = $config['splunk_realm'] ?? 'us1';
-$since = $config['stats_since'] ?? '2026-12-01';
 $api = $config['api_url'] ?? "https://api.$realm.signalfx.com";
-$cache = dirname($config_file) . '/novvicki-count.json';
+$cache_file = dirname($config_file) . '/web-count.json';
+$cache = is_readable($cache_file) ? (json_decode((string) file_get_contents($cache_file), true) ?: []) : [];
 
-if (is_readable($cache) && time() - filemtime($cache) < 60) {
-    readfile($cache);
+$offset = (int) ($config['offset'][$key] ?? 0);
+$reply = fn(int $sessions) => json_encode(['sessions' => $sessions + $offset, 'since' => $site['since']]);
+
+if (isset($cache[$key]) && time() - $cache[$key]['t'] < 60) {
+    echo $reply($cache[$key]['sessions']);
     exit;
 }
 
-// zwraca [ok, suma punktów] dla jednego okna; 404 oznacza brak danych w tym okresie
-function window_sum(string $api, string $token, int $begin, int $finish, int $resolution, callable $keep): array {
+// returns [ok, sum of points] for one query and window; 404 means no data in that period
+function window_sum(string $api, string $token, string $query, int $begin, int $finish, int $resolution, callable $keep): array {
     if ($finish <= $begin) {
         return [true, 0];
     }
-    $q = http_build_query(['query' => 'sf_metric:"novvicki.sessions"', 'startMs' => $begin,
-                           'endMs' => $finish, 'resolution' => $resolution]);
+    $q = http_build_query(['query' => $query, 'startMs' => $begin, 'endMs' => $finish, 'resolution' => $resolution]);
     $ch = curl_init("$api/v1/timeserieswindow?$q");
     curl_setopt_array($ch, [
-        CURLOPT_HTTPHEADER => ['X-SF-Token: ' . $token],
+        CURLOPT_HTTPHEADER => ["X-SF-Token: $token"],
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT => 15,
     ]);
@@ -72,30 +110,38 @@ function window_sum(string $api, string $token, int $begin, int $finish, int $re
     return [true, $sum];
 }
 
+$queries = ["sf_metric:\"{$site['legacy']}\""];
+foreach ($site['hosts'] as $h) {
+    $queries[] = "sf_metric:\"web.sessions\" AND host:\"$h\"";
+}
+
 $hour = 3600000;
-$start = (int) (strtotime($since . ' 00:00:00 UTC') * 1000);
+$start = (int) (strtotime($site['since'] . ' 00:00:00 UTC') * 1000);
 $now = (int) (microtime(true) * 1000);
 $border = max($start, intdiv($now - 2 * $hour, $hour) * $hour);
 
-[$ok1, $old] = window_sum($api, $config['splunk_api_token'], $start, $border, $hour, fn($ts) => $ts < $border);
-[$ok2, $recent] = window_sum($api, $config['splunk_api_token'], $border, $now, 60000, fn($ts) => $ts >= $border);
-
-if (!$ok1 || !$ok2) {
-    // Splunk niedostępny: podaj ostatnią znaną wartość, jeśli jest
-    if (is_readable($cache)) {
-        readfile($cache);
-    } else {
-        http_response_code(502);
-        echo '{}';
+$total = 0;
+foreach ($queries as $query) {
+    [$ok1, $old] = window_sum($api, $config['splunk_api_token'], $query, $start, $border, $hour, fn($ts) => $ts < $border);
+    [$ok2, $recent] = window_sum($api, $config['splunk_api_token'], $query, $border, $now, 60000, fn($ts) => $ts >= $border);
+    if (!$ok1 || !$ok2) {
+        // Splunk unavailable: serve the last known value if there is one
+        if (isset($cache[$key])) {
+            echo $reply($cache[$key]['sessions']);
+        } else {
+            http_response_code(502);
+            echo '{}';
+        }
+        exit;
     }
-    exit;
+    $total += $old + $recent;
 }
 
-$sessions = (int) round($old + $recent);
-// opcjonalna wartość startowa dodawana do wyniku (display_offset w novvicki.ini)
-$offset = (int) ($config['display_offset'] ?? 0);
-$json = json_encode(['sessions' => $sessions + $offset, 'since' => $since]);
+$sessions = (int) round($total);
 if ($sessions > 0) {
-    @file_put_contents($cache, $json, LOCK_EX);  // zero zwykle znaczy, że pierwszej wizyty jeszcze nie ma w Splunku
+    // re-read just before writing so parallel requests for other sites are not overwritten
+    $fresh = is_readable($cache_file) ? (json_decode((string) file_get_contents($cache_file), true) ?: []) : [];
+    $fresh[$key] = ['sessions' => $sessions, 't' => time()];
+    @file_put_contents($cache_file, json_encode($fresh), LOCK_EX);
 }
-echo $json;
+echo $reply($sessions);

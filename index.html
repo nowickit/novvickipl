@@ -78,25 +78,10 @@
   <p id="signal">// signal received</p>
   <img class="mail" src="c.png" width="179" height="20" alt="">
 </main>
+<script src="https://novvicki.pl/api/web.js" async></script>
 <script>
-  // licznik sesji: jeden sygnał na sesję przeglądarki, tylko ogólne kategorie
-  try {
-    if (!sessionStorage.getItem("nv-visit")) {
-      sessionStorage.setItem("nv-visit", "1");
-      let ref = "";
-      try { ref = document.referrer ? new URL(document.referrer).hostname : ""; } catch (e) {}
-      const w = window.innerWidth;
-      const q = new URLSearchParams({
-        host: location.hostname, ref,
-        lang: (navigator.language || "").slice(0, 2).toLowerCase(),
-        screen: w < 600 ? "maly" : w < 1100 ? "sredni" : "duzy",
-        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
-      });
-      navigator.sendBeacon("/api/visit.php?" + q);
-    }
-  } catch (e) {}
-  // łączna liczba sesji ze Splunka (api/count.php trzyma ją w cache przez minutę)
-  fetch("/api/count.php")
+  // licznik wspólny dla stron novvicki.pl: web.js zgłasza wizytę, count.php zwraca sumę sesji
+  fetch("/api/count.php?host=" + location.hostname)
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (d) {
       if (!d || !d.sessions) return;

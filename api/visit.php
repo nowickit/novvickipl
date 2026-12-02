@@ -1,13 +1,35 @@
 <?php
-// novvicki.pl: licznik sesji. Strona wysyła tu sygnał przy pierwszym wejściu w sesji
-// przeglądarki, a skrypt dodaje 1 do metryki novvicki.sessions w Splunk Observability Cloud.
-// Token do wysyłania (tylko ingest) jest w pliku novvicki.ini w katalogu domowym hostingu,
-// poza katalogiem strony i poza repozytorium. Nigdy nie trafia do przeglądarki.
+// Shared visit collector for all novvicki.pl sites. Pages load api/web.js, which sends:
+//   e=view  on every page load (new=1 on the first load of a browser session)
+//   e=end   when the page is hidden or closed (active seconds, scroll depth buckets)
 //
-// Prywatność: nie zapisujemy adresu IP ani pełnego identyfikatora przeglądarki. Każdy wymiar
-// ma krótką, zamkniętą listę wartości (to też ogranicza liczbę szeregów czasowych w Splunku).
+// Splunk Observability Cloud (one metric family, the host dimension tells the sites apart):
+//   web.sessions         counter, +1 per new session, low-cardinality dimensions for charts
+//   web.pageviews        counter, +1 per page load
+//   web.engaged_seconds  counter, active (visible) seconds; divide by web.pageviews for an average
+//   web.scroll_depth     counter, +1 per page view that reached 25/50/75/100 % (dimension depth)
+//   event web.session    custom event per new session with the full details (exact screen,
+//                        viewport, time zone, user agent, UTM tags...). Skipped with Do Not Track.
+//
+// Config: web.ini in the hosting home directory, outside the web root and the repository
+// (.htaccess also blocks .ini). Tokens never reach the browser. No IP address is stored.
+//   splunk_ingest_token = "..."
+//   splunk_api_token    = "..."          (count.php)
+//   splunk_realm        = "us1"
+//   ha_webhook_url      = "https://..."  (optional Home Assistant notification)
+//   ha_notify_hosts     = "novvicki.pl"  (comma list of hosts that notify Home Assistant)
+//   offset[indie-campers.novvicki.pl] = 1000   (count.php, added to the displayed total)
 
 header('Cache-Control: no-store');
+
+// sites allowed to report, with their known pages; www. and the GitHub Pages copy keep their own host
+const HOSTS = [
+    'novvicki.pl' => ['index'],
+    'www.novvicki.pl' => ['index'],
+    'indie-campers.novvicki.pl' => ['index'],
+    'podcast-digest.novvicki.pl' => ['index', 'odcinki', 'testy-ab', 'tworcy', 'skrot', 'tytuly'],
+    'nowickit.github.io' => ['index', 'odcinki', 'testy-ab', 'tworcy', 'skrot', 'tytuly'],
+];
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
@@ -15,20 +37,46 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 
 $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
-// boty i podglądy linków (komunikatory, wyszukiwarki) nie są wizytami
-if ($ua === '' || preg_match('/bot|crawl|spider|slurp|preview|facebookexternalhit|headless|lighthouse/i', $ua)) {
+// bots and link previews (messengers, search engines) are not visits
+if ($ua === '' || preg_match('/bot|crawl|spider|slurp|preview|facebookexternalhit|headless|lighthouse|python|curl|wget|httpclient/i', $ua)) {
     http_response_code(204);
     exit;
 }
 
-$config_file = getenv('NOVVICKI_CONFIG') ?: dirname(__DIR__, 2) . '/novvicki.ini';
-$config = is_readable($config_file) ? parse_ini_file($config_file) : false;
-if (!$config || empty($config['splunk_ingest_token'])) {
+// the browser's Origin header names the site; the host parameter is the fallback
+$origin_host = strtolower((string) parse_url($_SERVER['HTTP_ORIGIN'] ?? '', PHP_URL_HOST));
+$host = $origin_host !== '' ? $origin_host : strtolower((string) ($_GET['host'] ?? ''));
+if (!isset(HOSTS[$host])) {
+    http_response_code(400);
+    exit;
+}
+
+$config = [];
+foreach ([dirname(__DIR__, 2), dirname(__DIR__, 3), dirname(__DIR__)] as $dir) {
+    if (is_readable("$dir/web.ini")) {
+        $config = parse_ini_file("$dir/web.ini") ?: [];
+        break;
+    }
+}
+if (empty($config['splunk_ingest_token'])) {
     http_response_code(503);
     exit;
 }
 $realm = $config['splunk_realm'] ?? 'us1';
-$url = $config['ingest_url'] ?? "https://ingest.$realm.signalfx.com/v2/datapoint";
+$ingest = $config['ingest_url'] ?? "https://ingest.$realm.signalfx.com";
+
+function param(string $name, int $max = 60): string {
+    $v = (string) ($_GET[$name] ?? '');
+    return mb_substr(preg_replace('/[\x00-\x1f\x7f]/u', '', $v) ?? '', 0, $max);
+}
+
+function num(string $name, float $min, float $max): ?float {
+    $v = $_GET[$name] ?? '';
+    if ($v === '' || !is_numeric($v)) {
+        return null;
+    }
+    return max($min, min($max, (float) $v));
+}
 
 function pick(string $value, array $allowed, string $fallback): string {
     return in_array($value, $allowed, true) ? $value : $fallback;
@@ -43,17 +91,53 @@ function first_match(string $text, array $rules, string $fallback): string {
     return $fallback;
 }
 
-// przeglądarka, system i typ urządzenia z identyfikatora przeglądarki (kolejność reguł ma znaczenie)
+function version(string $text, array $patterns): string {
+    foreach ($patterns as $pattern) {
+        if (preg_match($pattern, $text, $m)) {
+            return str_replace('_', '.', $m[1]);
+        }
+    }
+    return '';
+}
+
+function post(string $url, string $token, array $body): int {
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => json_encode($body),
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-SF-Token: $token"],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 5,
+    ]);
+    curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    return $status;
+}
+
+// ---------- page, browser, system, device ----------
+
+$path = param('path', 120);
+$page_name = preg_replace('/\.html?$/', '', basename($path));
+$page = pick($page_name === '' ? 'index' : $page_name, HOSTS[$host], 'other');
+
+// rule order matters: in-app browsers first, Chrome before Safari
 $browser = first_match($ua, [
-    '/FBAN|FBAV|FB_IAB/' => 'facebook',
+    '/FBAN|FBAV|FB_IAB|MESSENGER/' => 'facebook',
     '/Instagram/' => 'instagram',
+    '/LinkedInApp/' => 'linkedin',
+    '/GSA\//' => 'google-app',
     '/Edg(A|iOS)?\//' => 'edge',
     '/OPR\/|Opera/' => 'opera',
     '/SamsungBrowser/' => 'samsung',
     '/Firefox\/|FxiOS/' => 'firefox',
     '/Chrome\/|CriOS/' => 'chrome',
     '/Safari\//' => 'safari',
-], 'inna');
+], 'other');
+$browser_version = version($ua, [
+    '/Edg(?:A|iOS)?\/(\d+)/', '/OPR\/(\d+)/', '/SamsungBrowser\/(\d+)/', '/(?:Firefox|FxiOS)\/(\d+)/',
+    '/(?:Chrome|CriOS)\/(\d+)/', '/Version\/(\d+(?:\.\d+)?)/',
+]);
 $os = first_match($ua, [
     '/iPhone|iPad|iPod/' => 'ios',
     '/Android/' => 'android',
@@ -61,17 +145,51 @@ $os = first_match($ua, [
     '/Windows/' => 'windows',
     '/Mac OS X|Macintosh/' => 'macos',
     '/Linux/' => 'linux',
-], 'inny');
+], 'other');
+$os_version = version($ua, [
+    '/(?:iPhone|CPU) OS (\d+[_.]\d+)/', '/Android (\d+(?:\.\d+)?)/', '/Windows NT (\d+\.\d+)/',
+    '/Mac OS X (\d+[_.]\d+)/', '/CrOS \S+ (\d+)/',
+]);
+$touch = (int) (num('touch', 0, 20) ?? 0);
 $device = first_match($ua, [
     '/iPad|Tablet/' => 'tablet',
     '/Android(?!.*Mobile)/' => 'tablet',
     '/Mobi|iPhone|iPod|Android/' => 'mobile',
 ], 'desktop');
+if ($device === 'desktop' && $os === 'macos' && $touch > 1) {
+    $device = 'tablet';  // iPadOS reports itself as a Mac
+    $os = 'ios';
+}
 
-// skąd przyszła wizyta: strona wysyła tylko nazwę domeny poprzedniej strony
-$ref = strtolower($_GET['ref'] ?? '');
-$referrer = $ref === '' ? 'bezposrednio' : first_match($ref, [
-    '/(^|\.)novvicki\.pl$/' => 'wewnetrzny',
+$dims_base = ['host' => $host, 'page' => $page, 'device' => $device];
+$token = $config['splunk_ingest_token'];
+
+// ---------- end of a page view: active time and scroll depth ----------
+
+if (($_GET['e'] ?? '') === 'end') {
+    $counters = [];
+    $sec = (int) (num('sec', 0, 1800) ?? 0);
+    if ($sec > 0) {
+        $counters[] = ['metric' => 'web.engaged_seconds', 'value' => $sec, 'dimensions' => $dims_base];
+    }
+    foreach (array_unique(explode(',', param('scroll', 20))) as $depth) {
+        if (in_array($depth, ['25', '50', '75', '100'], true)) {
+            $counters[] = ['metric' => 'web.scroll_depth', 'value' => 1,
+                'dimensions' => $dims_base + ['depth' => $depth]];
+        }
+    }
+    $status = $counters ? post("$ingest/v2/datapoint", $token, ['counter' => $counters]) : 200;
+    http_response_code($status >= 200 && $status < 300 ? 204 : 502);
+    exit;
+}
+
+// ---------- page view / new session ----------
+
+// where the visit came from: the page sends only the previous page's host name
+$ref = strtolower(param('ref', 100));
+$referrer = $ref === '' ? 'direct' : first_match($ref, [
+    '/(^|\.)(novvicki\.pl|nowickit\.github\.io)$/' => 'internal',
+    '/(^|\.)(chatgpt\.com|openai\.com|perplexity\.ai|claude\.ai|gemini\.google\.com|copilot\.microsoft\.com)$/' => 'ai',
     '/(^|\.)google\./' => 'google',
     '/(^|\.)bing\.com$/' => 'bing',
     '/(^|\.)duckduckgo\.com$/' => 'duckduckgo',
@@ -83,120 +201,107 @@ $referrer = $ref === '' ? 'bezposrednio' : first_match($ref, [
     '/(^|\.)(youtube\.com|youtu\.be)$/' => 'youtube',
     '/(^|\.)github\.com$/' => 'github',
     '/(^|\.)reddit\.com$/' => 'reddit',
-], 'inny');
+    '/(^|\.)(whatsapp\.com|wa\.me)$/' => 'whatsapp',
+    '/(^|\.)(trustpilot\.com|tripadvisor\.)/' => 'reviews',
+], 'other');
 
-// przybliżony kraj ze strefy czasowej urządzenia (bez adresu IP); strefy spoza listy = "inny"
+// approximate country from the device's time zone (no IP address); unlisted zones = "other"
 $zones = [
-    'Europe/Warsaw' => 'PL',
-    'Europe/Berlin' => 'DE',
-    'Europe/Busingen' => 'DE',
-    'Europe/London' => 'GB',
-    'Europe/Dublin' => 'IE',
-    'Europe/Paris' => 'FR',
-    'Europe/Amsterdam' => 'NL',
-    'Europe/Brussels' => 'BE',
-    'Europe/Luxembourg' => 'LU',
-    'Europe/Vienna' => 'AT',
-    'Europe/Zurich' => 'CH',
-    'Europe/Prague' => 'CZ',
-    'Europe/Bratislava' => 'SK',
-    'Europe/Budapest' => 'HU',
-    'Europe/Ljubljana' => 'SI',
-    'Europe/Zagreb' => 'HR',
-    'Europe/Rome' => 'IT',
-    'Europe/Madrid' => 'ES',
-    'Atlantic/Canary' => 'ES',
-    'Europe/Lisbon' => 'PT',
-    'Europe/Copenhagen' => 'DK',
-    'Europe/Stockholm' => 'SE',
-    'Europe/Oslo' => 'NO',
-    'Europe/Helsinki' => 'FI',
-    'Europe/Tallinn' => 'EE',
-    'Europe/Riga' => 'LV',
-    'Europe/Vilnius' => 'LT',
-    'Europe/Kyiv' => 'UA',
-    'Europe/Kiev' => 'UA',
-    'Europe/Minsk' => 'BY',
-    'Europe/Bucharest' => 'RO',
-    'Europe/Sofia' => 'BG',
-    'Europe/Athens' => 'GR',
-    'Europe/Istanbul' => 'TR',
-    'Europe/Belgrade' => 'RS',
-    'Europe/Moscow' => 'RU',
-    'Europe/Chisinau' => 'MD',
-    'Europe/Malta' => 'MT',
-    'Asia/Nicosia' => 'CY',
-    'Atlantic/Reykjavik' => 'IS',
-    'America/New_York' => 'US',
-    'America/Chicago' => 'US',
-    'America/Denver' => 'US',
-    'America/Phoenix' => 'US',
-    'America/Los_Angeles' => 'US',
-    'America/Anchorage' => 'US',
-    'Pacific/Honolulu' => 'US',
-    'America/Detroit' => 'US',
-    'America/Indiana/Indianapolis' => 'US',
-    'America/Toronto' => 'CA',
-    'America/Vancouver' => 'CA',
-    'America/Edmonton' => 'CA',
-    'America/Winnipeg' => 'CA',
-    'America/Halifax' => 'CA',
-    'America/Mexico_City' => 'MX',
-    'America/Sao_Paulo' => 'BR',
-    'America/Argentina/Buenos_Aires' => 'AR',
-    'Asia/Dubai' => 'AE',
-    'Asia/Jerusalem' => 'IL',
-    'Asia/Tel_Aviv' => 'IL',
-    'Asia/Kolkata' => 'IN',
-    'Asia/Singapore' => 'SG',
-    'Asia/Bangkok' => 'TH',
-    'Asia/Tokyo' => 'JP',
-    'Asia/Seoul' => 'KR',
-    'Asia/Shanghai' => 'CN',
-    'Asia/Hong_Kong' => 'HK',
-    'Asia/Taipei' => 'TW',
-    'Australia/Sydney' => 'AU',
-    'Australia/Melbourne' => 'AU',
-    'Australia/Brisbane' => 'AU',
-    'Australia/Perth' => 'AU',
-    'Pacific/Auckland' => 'NZ',
-    'Africa/Johannesburg' => 'ZA',
-    'Africa/Cairo' => 'EG',
+    'Europe/Warsaw' => 'PL', 'Europe/Berlin' => 'DE', 'Europe/Busingen' => 'DE', 'Europe/London' => 'GB',
+    'Europe/Dublin' => 'IE', 'Europe/Paris' => 'FR', 'Europe/Amsterdam' => 'NL', 'Europe/Brussels' => 'BE',
+    'Europe/Luxembourg' => 'LU', 'Europe/Vienna' => 'AT', 'Europe/Zurich' => 'CH', 'Europe/Prague' => 'CZ',
+    'Europe/Bratislava' => 'SK', 'Europe/Budapest' => 'HU', 'Europe/Ljubljana' => 'SI', 'Europe/Zagreb' => 'HR',
+    'Europe/Rome' => 'IT', 'Europe/Madrid' => 'ES', 'Atlantic/Canary' => 'ES', 'Europe/Lisbon' => 'PT',
+    'Europe/Copenhagen' => 'DK', 'Europe/Stockholm' => 'SE', 'Europe/Oslo' => 'NO', 'Europe/Helsinki' => 'FI',
+    'Europe/Tallinn' => 'EE', 'Europe/Riga' => 'LV', 'Europe/Vilnius' => 'LT', 'Europe/Kyiv' => 'UA',
+    'Europe/Kiev' => 'UA', 'Europe/Minsk' => 'BY', 'Europe/Bucharest' => 'RO', 'Europe/Sofia' => 'BG',
+    'Europe/Athens' => 'GR', 'Europe/Istanbul' => 'TR', 'Europe/Belgrade' => 'RS', 'Europe/Moscow' => 'RU',
+    'Europe/Chisinau' => 'MD', 'Europe/Malta' => 'MT', 'Asia/Nicosia' => 'CY', 'Atlantic/Reykjavik' => 'IS',
+    'America/New_York' => 'US', 'America/Chicago' => 'US', 'America/Denver' => 'US', 'America/Boise' => 'US',
+    'America/Phoenix' => 'US', 'America/Los_Angeles' => 'US', 'America/Anchorage' => 'US',
+    'Pacific/Honolulu' => 'US', 'America/Detroit' => 'US', 'America/Indiana/Indianapolis' => 'US',
+    'America/Toronto' => 'CA', 'America/Vancouver' => 'CA', 'America/Edmonton' => 'CA',
+    'America/Winnipeg' => 'CA', 'America/Halifax' => 'CA', 'America/Mexico_City' => 'MX',
+    'America/Sao_Paulo' => 'BR', 'America/Argentina/Buenos_Aires' => 'AR', 'Asia/Dubai' => 'AE',
+    'Asia/Jerusalem' => 'IL', 'Asia/Tel_Aviv' => 'IL', 'Asia/Kolkata' => 'IN', 'Asia/Calcutta' => 'IN',
+    'Asia/Singapore' => 'SG', 'Asia/Bangkok' => 'TH', 'Asia/Tokyo' => 'JP', 'Asia/Seoul' => 'KR',
+    'Asia/Shanghai' => 'CN', 'Asia/Hong_Kong' => 'HK', 'Asia/Taipei' => 'TW', 'Asia/Manila' => 'PH',
+    'Australia/Sydney' => 'AU', 'Australia/Melbourne' => 'AU', 'Australia/Brisbane' => 'AU',
+    'Australia/Perth' => 'AU', 'Pacific/Auckland' => 'NZ', 'Africa/Johannesburg' => 'ZA', 'Africa/Cairo' => 'EG',
 ];
-$country = $zones[$_GET['tz'] ?? ''] ?? 'inny';
+$tz = param('tz', 60);
+$country = $zones[$tz] ?? 'other';
 
-$dimensions = [
-    'host' => pick($_GET['host'] ?? '', ['novvicki.pl', 'www.novvicki.pl'], 'inny'),
+$vw = (int) (num('vw', 0, 10000) ?? 0);
+$is_new = ($_GET['new'] ?? '') === '1';
+$visits = (int) (num('visits', 0, 100000) ?? 0);
+$utm_source = strtolower(param('utm_source'));
+
+$dimensions = $dims_base + [
     'browser' => $browser,
     'os' => $os,
-    'device' => $device,
     'referrer' => $referrer,
-    'lang' => pick($_GET['lang'] ?? '', ['pl', 'en', 'de', 'uk'], 'inny'),
-    'screen' => pick($_GET['screen'] ?? '', ['maly', 'sredni', 'duzy'], 'sredni'),
+    'source' => $utm_source === '' ? 'none' : pick($utm_source, ['facebook', 'linkedin', 'instagram', 'x',
+        'reddit', 'whatsapp', 'messenger', 'email', 'newsletter', 'google', 'youtube'], 'other'),
+    'lang' => pick(strtolower(substr(param('lang', 10), 0, 2)), ['pl', 'en', 'de', 'uk', 'es', 'fr', 'it', 'nl'], 'other'),
+    'theme' => pick(param('theme'), ['dark', 'light'], 'light'),
+    'screen' => $vw === 0 ? 'unknown' : ($vw < 600 ? 'small' : ($vw < 1100 ? 'medium' : 'large')),
     'country' => $country,
+    'visitor' => $visits > 1 ? 'returning' : 'new',
 ];
 
-$body = json_encode(['counter' => [[
-    'metric' => 'novvicki.sessions',
-    'value' => 1,
-    'dimensions' => $dimensions,
-]]]);
+$counters = [['metric' => 'web.pageviews', 'value' => 1,
+    'dimensions' => $dims_base + ['referrer' => $referrer, 'country' => $country]]];
+if ($is_new) {
+    $counters[] = ['metric' => 'web.sessions', 'value' => 1, 'dimensions' => $dimensions];
+}
+$status = post("$ingest/v2/datapoint", $token, ['counter' => $counters]);
 
-$ch = curl_init($url);
-curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_POSTFIELDS => $body,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-SF-Token: ' . $config['splunk_ingest_token']],
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 5,
-]);
-curl_exec($ch);
-$status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-curl_close($ch);
+// detailed event, once per session, unless the browser asks not to be tracked
+if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
+    $sw = num('sw', 0, 20000);
+    $properties = array_filter([
+        'path' => $path,
+        'referrer_host' => $ref,
+        'utm_source' => param('utm_source'),
+        'utm_medium' => param('utm_medium'),
+        'utm_campaign' => param('utm_campaign'),
+        'click_id' => pick(param('click'), ['facebook', 'google', 'bing'], ''),
+        'browser_version' => $browser_version,
+        'os_version' => $os_version,
+        'user_agent' => mb_substr($ua, 0, 300),
+        'language' => param('lang', 20),
+        'languages' => param('langs', 60),
+        'timezone' => $tz,
+        'utc_offset_min' => num('tzo', -840, 840),
+        'screen' => $sw !== null ? (int) $sw . 'x' . (int) (num('sh', 0, 20000) ?? 0) : '',
+        'viewport' => $vw ? $vw . 'x' . (int) (num('vh', 0, 20000) ?? 0) : '',
+        'pixel_ratio' => num('dpr', 0, 10),
+        'touch_points' => $touch,
+        'reduced_motion' => param('motion') === 'reduce',
+        'high_contrast' => param('contrast') === 'more',
+        'installed_app' => ($_GET['pwa'] ?? '') === '1',
+        'connection' => pick(param('net'), ['slow-2g', '2g', '3g', '4g'], ''),
+        'save_data' => ($_GET['save'] ?? '') === '1',
+        'cpu_cores' => num('cores', 0, 256),
+        'memory_gb' => num('mem', 0, 64),
+        'visit_number' => $visits ?: null,
+        'days_since_last_visit' => num('last', 0, 10000),
+        'navigation' => pick(param('nav'), ['navigate', 'reload', 'back_forward', 'prerender'], ''),
+        'ttfb_ms' => num('ttfb', 0, 120000),
+    ], fn($v) => $v !== null && $v !== '' && $v !== false);
+    post("$ingest/v2/event", $token, [[
+        'category' => 'USER_DEFINED',
+        'eventType' => 'web.session',
+        'dimensions' => $dimensions,
+        'properties' => $properties,
+        'timestamp' => (int) round(microtime(true) * 1000),
+    ]]);
+}
 
-// powiadomienie w Home Assistant (opcjonalne): te same ogólne wymiary, bez IP.
-// Adres webhooka (ha_webhook_url) jest w novvicki.ini, bo id webhooka działa jak hasło.
-if (!empty($config['ha_webhook_url'])) {
+// optional Home Assistant notification for the hosts listed in ha_notify_hosts
+$notify = array_map('trim', explode(',', $config['ha_notify_hosts'] ?? 'novvicki.pl,www.novvicki.pl'));
+if ($is_new && !empty($config['ha_webhook_url']) && in_array($host, $notify, true)) {
     $ha = curl_init($config['ha_webhook_url']);
     curl_setopt_array($ha, [
         CURLOPT_POST => true,

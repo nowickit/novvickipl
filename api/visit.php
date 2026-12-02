@@ -8,17 +8,29 @@
 //   web.pageviews        counter, +1 per page load
 //   web.engaged_seconds  counter, active (visible) seconds; divide by web.pageviews for an average
 //   web.scroll_depth     counter, +1 per page view that reached 25/50/75/100 % (dimension depth)
+//   web.unique_visitors  counter, +1 the first time a device (IP + browser) visits a site on a day
 //   event web.session    custom event per new session with the full details (exact screen,
-//                        viewport, time zone, user agent, UTM tags...). Skipped with Do Not Track.
+//                        viewport, time zone, user agent, UTM tags, city, network...). Skipped
+//                        with Do Not Track.
+//
+// IP address: used during the request and never stored or sent anywhere.
+//   - looked up in local DB-IP Lite databases (geo/ next to web.ini, outside the web root):
+//     real country (metric dimension), region, city and network owner (event only).
+//     IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0. Update monthly: tools/update-geo.sh
+//   - turned into visitor_hash = HMAC(IP + user agent) with a key that changes every day, so the
+//     same device can be recognised within one day but not followed across days. Today's hashes
+//     are kept in web-visitors.json next to web.ini to count unique visitors; the file resets daily.
 //
 // Config: web.ini in the hosting home directory, outside the web root and the repository
-// (.htaccess also blocks .ini). Tokens never reach the browser. No IP address is stored.
+// (.htaccess also blocks .ini). Tokens never reach the browser.
 //   splunk_ingest_token = "..."
 //   splunk_api_token    = "..."          (count.php)
 //   splunk_realm        = "us1"
 //   ha_webhook_url      = "https://..."  (optional Home Assistant notification)
 //   ha_notify_hosts     = "novvicki.pl"  (comma list of hosts that notify Home Assistant)
 //   offset[indie-campers.novvicki.pl] = 1000   (count.php, added to the displayed total)
+//   ip_hash_secret      = "..."          (random string, base of the daily visitor_hash key)
+//   geo_dir             = "/path/geo"    (optional, default: geo/ next to web.ini)
 
 header('Cache-Control: no-store');
 
@@ -52,9 +64,11 @@ if (!isset(HOSTS[$host])) {
 }
 
 $config = [];
+$config_dir = '';
 foreach ([dirname(__DIR__, 2), dirname(__DIR__, 3), dirname(__DIR__)] as $dir) {
     if (is_readable("$dir/web.ini")) {
         $config = parse_ini_file("$dir/web.ini") ?: [];
+        $config_dir = $dir;
         break;
     }
 }
@@ -232,6 +246,48 @@ $zones = [
 $tz = param('tz', 60);
 $country = $zones[$tz] ?? 'other';
 
+// ---------- IP address: geolocation and daily visitor hash (the IP itself is never kept) ----------
+
+$ip = $_SERVER['REMOTE_ADDR'] ?? '';
+$geo = [];
+$geo_dir = $config['geo_dir'] ?? "$config_dir/geo";
+if ($ip !== '' && is_readable("$geo_dir/dbip-city-lite.mmdb")) {
+    try {
+        foreach (['Reader/Decoder', 'Reader/InvalidDatabaseException', 'Reader/Metadata', 'Reader/Util', 'Reader'] as $f) {
+            require_once __DIR__ . "/lib/MaxMind/Db/$f.php";
+        }
+        $city_db = new MaxMind\Db\Reader("$geo_dir/dbip-city-lite.mmdb");
+        $c = $city_db->get($ip) ?? [];
+        $city_db->close();
+        $geo = [
+            'country' => $c['country']['iso_code'] ?? '',
+            'region' => $c['subdivisions'][0]['names']['en'] ?? '',
+            'city' => $c['city']['names']['en'] ?? '',
+            'eu' => $c['country']['is_in_european_union'] ?? null,
+        ];
+        if (is_readable("$geo_dir/dbip-asn-lite.mmdb")) {
+            $asn_db = new MaxMind\Db\Reader("$geo_dir/dbip-asn-lite.mmdb");
+            $a = $asn_db->get($ip) ?? [];
+            $asn_db->close();
+            $geo['network'] = $a['autonomous_system_organization'] ?? '';
+            $geo['asn'] = $a['autonomous_system_number'] ?? null;
+        }
+    } catch (Throwable $e) {
+        $geo = [];  // a missing or broken database never blocks counting
+    }
+}
+if (preg_match('/^[A-Z]{2}$/', $geo['country'] ?? '')) {
+    $country = $geo['country'];  // real country from the IP beats the time zone guess
+}
+
+$visitor_hash = '';
+$first_today = false;
+if ($ip !== '') {
+    $secret = $config['ip_hash_secret'] ?? hash('sha256', $config['splunk_ingest_token']);
+    $day_key = hash_hmac('sha256', gmdate('Y-m-d'), $secret);
+    $visitor_hash = substr(hash_hmac('sha256', "$ip|$ua", $day_key), 0, 16);
+}
+
 $vw = (int) (num('vw', 0, 10000) ?? 0);
 $is_new = ($_GET['new'] ?? '') === '1';
 $visits = (int) (num('visits', 0, 100000) ?? 0);
@@ -254,6 +310,32 @@ $counters = [['metric' => 'web.pageviews', 'value' => 1,
     'dimensions' => $dims_base + ['referrer' => $referrer, 'country' => $country]]];
 if ($is_new) {
     $counters[] = ['metric' => 'web.sessions', 'value' => 1, 'dimensions' => $dimensions];
+}
+
+// unique visitors: has this device (visitor_hash) already visited this site today?
+if ($is_new && $visitor_hash !== '' && $config_dir !== '') {
+    $fh = @fopen("$config_dir/web-visitors.json", 'c+');
+    if ($fh && flock($fh, LOCK_EX)) {
+        $seen = json_decode((string) stream_get_contents($fh), true) ?: [];
+        if (($seen['date'] ?? '') !== gmdate('Y-m-d')) {
+            $seen = ['date' => gmdate('Y-m-d'), 'hosts' => []];  // new day, new key: forget yesterday
+        }
+        if (empty($seen['hosts'][$host][$visitor_hash])) {
+            $seen['hosts'][$host][$visitor_hash] = 1;
+            $first_today = true;
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, json_encode($seen));
+        }
+        flock($fh, LOCK_UN);
+    }
+    if ($fh) {
+        fclose($fh);
+    }
+    if ($first_today) {
+        $counters[] = ['metric' => 'web.unique_visitors', 'value' => 1,
+            'dimensions' => $dims_base + ['country' => $country]];
+    }
 }
 $status = post("$ingest/v2/datapoint", $token, ['counter' => $counters]);
 
@@ -289,7 +371,14 @@ if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
         'days_since_last_visit' => num('last', 0, 10000),
         'navigation' => pick(param('nav'), ['navigate', 'reload', 'back_forward', 'prerender'], ''),
         'ttfb_ms' => num('ttfb', 0, 120000),
-    ], fn($v) => $v !== null && $v !== '' && $v !== false);
+        'city' => $geo['city'] ?? '',
+        'region' => $geo['region'] ?? '',
+        'in_eu' => $geo['eu'] ?? null,
+        'network' => $geo['network'] ?? '',
+        'asn' => $geo['asn'] ?? null,
+        'visitor_hash' => $visitor_hash,
+        'first_visit_today' => $first_today,
+    ], fn($v) => $v !== null && $v !== '');
     post("$ingest/v2/event", $token, [[
         'category' => 'USER_DEFINED',
         'eventType' => 'web.session',
@@ -305,7 +394,8 @@ if ($is_new && !empty($config['ha_webhook_url']) && in_array($host, $notify, tru
     $ha = curl_init($config['ha_webhook_url']);
     curl_setopt_array($ha, [
         CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode($dimensions),
+        CURLOPT_POSTFIELDS => json_encode($dimensions + ['city' => $geo['city'] ?? '',
+            'network' => $geo['network'] ?? '', 'first_today' => $first_today]),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT => 4,

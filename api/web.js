@@ -27,7 +27,8 @@
       }
     } catch (e) {}
   };
-  const base = { host: location.hostname, path: location.pathname.slice(0, 120) };
+  // wd: the browser is driven by automation (link scanners); such visits are not counted
+  const base = { host: location.hostname, path: location.pathname.slice(0, 120), wd: navigator.webdriver ? 1 : 0 };
 
   // ---- view ----
   const isNew = !(session && store(session, "web-session"));

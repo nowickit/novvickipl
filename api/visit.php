@@ -12,6 +12,8 @@
 //   event web.session    custom event per new session with the full details (exact screen,
 //                        viewport, time zone, user agent, UTM tags, city, network...). Skipped
 //                        with Do Not Track.
+//   web.scanner_visits   counter, +1 per session of a link scanner (see SCANNER_NETWORKS below);
+//   event web.scanner    the same details as web.session. Scanners never touch the counters above.
 //
 // IP address: used during the request and never stored or sent anywhere.
 //   - looked up in local DB-IP Lite databases (geo/ next to web.ini, outside the web root):
@@ -28,6 +30,7 @@
 //   splunk_realm        = "us1"
 //   ha_webhook_url      = "https://..."  (optional Home Assistant notification)
 //   ha_notify_hosts     = "novvicki.pl"  (comma list of hosts that notify Home Assistant)
+//   ha_scanner_hosts    = "novvicki.pl"  (same for scanner visits; default adds indie-campers)
 //   offset[indie-campers.novvicki.pl] = 1000   (count.php, added to the displayed total)
 //   ip_hash_secret      = "..."          (random string, base of the daily visitor_hash key)
 //   geo_dir             = "/path/geo"    (optional, default: geo/ next to web.ini)
@@ -178,9 +181,60 @@ if ($device === 'desktop' && $os === 'macos' && $touch > 1) {
 $dims_base = ['host' => $host, 'page' => $page, 'device' => $device];
 $token = $config['splunk_ingest_token'];
 
+// ---------- IP address: geolocation and network owner (the IP itself is never kept) ----------
+
+$ip = $_SERVER['REMOTE_ADDR'] ?? '';
+$geo = [];
+$geo_dir = $config['geo_dir'] ?? "$config_dir/geo";
+if ($ip !== '' && is_readable("$geo_dir/dbip-city-lite.mmdb")) {
+    try {
+        foreach (['Reader/Decoder', 'Reader/InvalidDatabaseException', 'Reader/Metadata', 'Reader/Util', 'Reader'] as $f) {
+            require_once __DIR__ . "/lib/MaxMind/Db/$f.php";
+        }
+        $city_db = new MaxMind\Db\Reader("$geo_dir/dbip-city-lite.mmdb");
+        $c = $city_db->get($ip) ?? [];
+        $city_db->close();
+        $geo = [
+            'country' => $c['country']['iso_code'] ?? '',
+            'region' => $c['subdivisions'][0]['names']['en'] ?? '',
+            'city' => $c['city']['names']['en'] ?? '',
+            'eu' => $c['country']['is_in_european_union'] ?? null,
+        ];
+        if (is_readable("$geo_dir/dbip-asn-lite.mmdb")) {
+            $asn_db = new MaxMind\Db\Reader("$geo_dir/dbip-asn-lite.mmdb");
+            $a = $asn_db->get($ip) ?? [];
+            $asn_db->close();
+            $geo['network'] = $a['autonomous_system_organization'] ?? '';
+            $geo['asn'] = $a['autonomous_system_number'] ?? null;
+        }
+    } catch (Throwable $e) {
+        $geo = [];  // a missing or broken database never blocks counting
+    }
+}
+
+// ---------- scanners: link checkers of mail and security services, cloud crawlers ----------
+// They open pages in a real browser (so the user agent filter above misses them), usually right
+// after a link is sent by e-mail or chat. They are reported (event web.scanner, counter
+// web.scanner_visits, Home Assistant) but never counted as visits. Networks that also carry real
+// people (Cloudflare WARP, iCloud Private Relay on Akamai/Fastly, Cisco Systems offices, Zscaler)
+// and commercial VPN hosts (M247, Datacamp, Leaseweb) are deliberately not listed.
+const SCANNER_NETWORKS = '/OpenDNS|Microsoft|Google|Amazon|Proofpoint|Mimecast|Barracuda|Palo Alto|'
+    . 'Forcepoint|Fortinet|Trend ?Micro|Sophos|Kaspersky|Symantec|Broadcom|McAfee|Trellix|Check ?Point|'
+    . 'DigitalOcean|Hetzner|Linode|Vultr|Choopa|Constant Company|Oracle|Alibaba|Tencent|Censys|Contabo/i';
+$scanner = '';
+if (($_GET['wd'] ?? '') === '1') {
+    $scanner = 'automated browser';
+} elseif (($geo['network'] ?? '') !== '' && preg_match(SCANNER_NETWORKS, $geo['network'])) {
+    $scanner = 'network';
+}
+
 // ---------- end of a page view: active time and scroll depth ----------
 
 if (($_GET['e'] ?? '') === 'end') {
+    if ($scanner !== '') {
+        http_response_code(204);  // a scanner's time on the page is not engagement
+        exit;
+    }
     $counters = [];
     $sec = (int) (num('sec', 0, 1800) ?? 0);
     if ($sec > 0) {
@@ -246,36 +300,8 @@ $zones = [
 $tz = param('tz', 60);
 $country = $zones[$tz] ?? 'other';
 
-// ---------- IP address: geolocation and daily visitor hash (the IP itself is never kept) ----------
+// ---------- daily visitor hash (the IP itself is never kept) ----------
 
-$ip = $_SERVER['REMOTE_ADDR'] ?? '';
-$geo = [];
-$geo_dir = $config['geo_dir'] ?? "$config_dir/geo";
-if ($ip !== '' && is_readable("$geo_dir/dbip-city-lite.mmdb")) {
-    try {
-        foreach (['Reader/Decoder', 'Reader/InvalidDatabaseException', 'Reader/Metadata', 'Reader/Util', 'Reader'] as $f) {
-            require_once __DIR__ . "/lib/MaxMind/Db/$f.php";
-        }
-        $city_db = new MaxMind\Db\Reader("$geo_dir/dbip-city-lite.mmdb");
-        $c = $city_db->get($ip) ?? [];
-        $city_db->close();
-        $geo = [
-            'country' => $c['country']['iso_code'] ?? '',
-            'region' => $c['subdivisions'][0]['names']['en'] ?? '',
-            'city' => $c['city']['names']['en'] ?? '',
-            'eu' => $c['country']['is_in_european_union'] ?? null,
-        ];
-        if (is_readable("$geo_dir/dbip-asn-lite.mmdb")) {
-            $asn_db = new MaxMind\Db\Reader("$geo_dir/dbip-asn-lite.mmdb");
-            $a = $asn_db->get($ip) ?? [];
-            $asn_db->close();
-            $geo['network'] = $a['autonomous_system_organization'] ?? '';
-            $geo['asn'] = $a['autonomous_system_number'] ?? null;
-        }
-    } catch (Throwable $e) {
-        $geo = [];  // a missing or broken database never blocks counting
-    }
-}
 if (preg_match('/^[A-Z]{2}$/', $geo['country'] ?? '')) {
     $country = $geo['country'];  // real country from the IP beats the time zone guess
 }
@@ -306,14 +332,21 @@ $dimensions = $dims_base + [
     'visitor' => $visits > 1 ? 'returning' : 'new',
 ];
 
-$counters = [['metric' => 'web.pageviews', 'value' => 1,
-    'dimensions' => $dims_base + ['referrer' => $referrer, 'country' => $country]]];
-if ($is_new) {
-    $counters[] = ['metric' => 'web.sessions', 'value' => 1, 'dimensions' => $dimensions];
+if ($scanner !== '') {
+    $network = mb_substr(preg_replace('/[^\p{L}\p{N} .,&-]/u', '', $geo['network'] ?? '') ?: 'unknown', 0, 40);
+    $scan_dims = $dims_base + ['country' => $country, 'network' => $network, 'reason' => $scanner];
+    $counters = $is_new ? [['metric' => 'web.scanner_visits', 'value' => 1, 'dimensions' => $scan_dims]] : [];
+    $dimensions += ['network' => $network, 'reason' => $scanner];  // event and Home Assistant
+} else {
+    $counters = [['metric' => 'web.pageviews', 'value' => 1,
+        'dimensions' => $dims_base + ['referrer' => $referrer, 'country' => $country]]];
+    if ($is_new) {
+        $counters[] = ['metric' => 'web.sessions', 'value' => 1, 'dimensions' => $dimensions];
+    }
 }
 
 // unique visitors: has this device (visitor_hash) already visited this site today?
-if ($is_new && $visitor_hash !== '' && $config_dir !== '') {
+if ($is_new && $scanner === '' && $visitor_hash !== '' && $config_dir !== '') {
     $fh = @fopen("$config_dir/web-visitors.json", 'c+');
     if ($fh && flock($fh, LOCK_EX)) {
         $seen = json_decode((string) stream_get_contents($fh), true) ?: [];
@@ -337,10 +370,10 @@ if ($is_new && $visitor_hash !== '' && $config_dir !== '') {
             'dimensions' => $dims_base + ['country' => $country]];
     }
 }
-$status = post("$ingest/v2/datapoint", $token, ['counter' => $counters]);
+$status = $counters ? post("$ingest/v2/datapoint", $token, ['counter' => $counters]) : 200;
 
-// detailed event, once per session, unless the browser asks not to be tracked
-if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
+// detailed event, once per session, unless the browser asks not to be tracked (scanners: always)
+if ($is_new && ($scanner !== '' || ($_GET['dnt'] ?? '') !== '1')) {
     $sw = num('sw', 0, 20000);
     $properties = array_filter([
         'path' => $path,
@@ -377,13 +410,16 @@ if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
         'network' => $geo['network'] ?? '',
         'asn' => $geo['asn'] ?? null,
         'visitor_hash' => $visitor_hash,
-        'first_visit_today' => $first_today,
+        'first_visit_today' => $scanner === '' ? $first_today : null,
+        'scanner_reason' => $scanner,
+        'viewport_is_screen' => $vw && $sw !== null && $vw === (int) $sw
+            && (int) (num('vh', 0, 20000) ?? 0) === (int) (num('sh', 0, 20000) ?? 0),
     ], fn($v) => $v !== null && $v !== '');
     // Splunk silently drops events whose properties contain JSON booleans: send "yes"/"no"
     $properties = array_map(fn($v) => is_bool($v) ? ($v ? 'yes' : 'no') : $v, $properties);
     post("$ingest/v2/event", $token, [[
         'category' => 'USER_DEFINED',
-        'eventType' => 'web.session',
+        'eventType' => $scanner !== '' ? 'web.scanner' : 'web.session',
         'dimensions' => $dimensions,
         'properties' => $properties,
         'timestamp' => (int) round(microtime(true) * 1000),
@@ -391,13 +427,17 @@ if ($is_new && ($_GET['dnt'] ?? '') !== '1') {
 }
 
 // optional Home Assistant notification for the hosts listed in ha_notify_hosts
-$notify = array_map('trim', explode(',', $config['ha_notify_hosts'] ?? 'novvicki.pl,www.novvicki.pl'));
+// (scanners: ha_scanner_hosts, by default also the indie-campers page)
+$notify = array_map('trim', explode(',', $scanner !== ''
+    ? ($config['ha_scanner_hosts'] ?? 'novvicki.pl,www.novvicki.pl,indie-campers.novvicki.pl')
+    : ($config['ha_notify_hosts'] ?? 'novvicki.pl,www.novvicki.pl')));
 if ($is_new && !empty($config['ha_webhook_url']) && in_array($host, $notify, true)) {
     $ha = curl_init($config['ha_webhook_url']);
     curl_setopt_array($ha, [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($dimensions + ['city' => $geo['city'] ?? '',
-            'network' => $geo['network'] ?? '', 'first_today' => $first_today]),
+            'network' => $geo['network'] ?? '', 'first_today' => $first_today,
+            'scanner' => $scanner !== '', 'scanner_reason' => $scanner]),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT => 4,

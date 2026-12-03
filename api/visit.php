@@ -14,6 +14,7 @@
 //                        with Do Not Track.
 //   web.scanner_visits   counter, +1 per session of a link scanner (see SCANNER_NETWORKS below);
 //   event web.scanner    the same details as web.session. Scanners never touch the counters above.
+//   web.rate_limited     counter, +1 the first time an address goes over a limit in an hour (see LIMIT_*)
 //
 // IP address: used during the request and never stored or sent anywhere.
 //   - looked up in local DB-IP Lite databases (geo/ next to web.ini, outside the web root):
@@ -220,12 +221,83 @@ if ($ip !== '' && is_readable("$geo_dir/dbip-city-lite.mmdb")) {
 // and commercial VPN hosts (M247, Datacamp, Leaseweb) are deliberately not listed.
 const SCANNER_NETWORKS = '/OpenDNS|Microsoft|Google|Amazon|Proofpoint|Mimecast|Barracuda|Palo Alto|'
     . 'Forcepoint|Fortinet|Trend ?Micro|Sophos|Kaspersky|Symantec|Broadcom|McAfee|Trellix|Check ?Point|'
-    . 'DigitalOcean|Hetzner|Linode|Vultr|Choopa|Constant Company|Oracle|Alibaba|Tencent|Censys|Contabo/i';
+    . 'DigitalOcean|Hetzner|Linode|Vultr|Choopa|Constant Company|Oracle|Alibaba|Tencent|Censys|Contabo|'
+    . 'Nazwa\\.pl|home\\.pl|LH\\.pl|cyber_?Folks|Atman|Beyond\\.pl|OVH|Scaleway|Hostinger|IONOS|netcup/i';
 $scanner = '';
+// a window larger than the screen at normal zoom is impossible in a real browser; headless Chrome
+// reports an 800x600 screen whatever its window size (zooming out lowers pixel_ratio below 1)
+$vw_q = num('vw', 0, 20000);
+$sw_q = num('sw', 0, 20000);
+$impossible = ($_GET['hl'] ?? '') === '1' || ($vw_q && $sw_q && $vw_q > $sw_q + 1
+    && (num('vh', 0, 20000) ?? 0) > (num('sh', 0, 20000) ?? 0) + 1 && (num('dpr', 0, 10) ?? 1) >= 1);
 if (($_GET['wd'] ?? '') === '1') {
     $scanner = 'automated browser';
+} elseif ($impossible) {
+    $scanner = 'impossible window';
 } elseif (($geo['network'] ?? '') !== '' && preg_match(SCANNER_NETWORKS, $geo['network'])) {
     $scanner = 'network';
+}
+
+// ---------- limits: one device cannot inflate the counters or flood the phone ----------
+// Counted per hour in web-limits.json next to web.ini, keyed by a daily HMAC of the IP address
+// (never the IP itself); the file starts over every hour. Over the limit the beacon is dropped;
+// the first drop per address and hour is reported as web.rate_limited (dimensions host, reason).
+const LIMIT_REQUESTS = 300;  // beacons (views and ends) per IP address per hour, all sites
+const LIMIT_SESSIONS = 10;   // new sessions per IP address per hour, all sites
+const LIMIT_NOTIFY = 15;     // Home Assistant notifications per hour, all visitors together
+const LIMIT_KEYS = 20000;    // addresses tracked per hour; keeps the file small under a flood
+
+// runs $fn on this hour's limit state under an exclusive lock and saves it; null if unavailable
+function with_limits(string $file, callable $fn) {
+    $fh = @fopen($file, 'c+');
+    if (!$fh || !flock($fh, LOCK_EX)) {
+        return null;  // no lock, no limit: counting never breaks because of this file
+    }
+    $state = json_decode((string) stream_get_contents($fh), true) ?: [];
+    if (($state['hour'] ?? '') !== gmdate('Y-m-d\TH')) {
+        $state = ['hour' => gmdate('Y-m-d\TH'), 'ip' => [], 'ha' => 0];
+    }
+    $result = $fn($state);
+    ftruncate($fh, 0);
+    rewind($fh);
+    fwrite($fh, json_encode($state));
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $result;
+}
+
+$secret = $config['ip_hash_secret'] ?? hash('sha256', $config['splunk_ingest_token']);
+$day_key = hash_hmac('sha256', gmdate('Y-m-d'), $secret);
+$limits_file = "$config_dir/web-limits.json";
+if ($ip !== '' && $config_dir !== '') {
+    $ip_key = substr(hash_hmac('sha256', "limit|$ip", $day_key), 0, 16);
+    $starts_session = ($_GET['e'] ?? '') !== 'end' && ($_GET['new'] ?? '') === '1';
+    $limited = with_limits($limits_file, function (array &$s) use ($ip_key, $starts_session) {
+        if (!isset($s['ip'][$ip_key])) {
+            if (count($s['ip']) >= LIMIT_KEYS) {
+                return ['flood', false];
+            }
+            $s['ip'][$ip_key] = ['r' => 0, 's' => 0];
+        }
+        $c = &$s['ip'][$ip_key];
+        $c['r']++;
+        if ($c['r'] > LIMIT_REQUESTS) {
+            return ['requests', $c['r'] === LIMIT_REQUESTS + 1];
+        }
+        if ($starts_session && ++$c['s'] > LIMIT_SESSIONS) {
+            return ['sessions', $c['s'] === LIMIT_SESSIONS + 1];
+        }
+        return null;
+    });
+    if ($limited) {
+        [$reason, $first] = $limited;
+        if ($first) {
+            post("$ingest/v2/datapoint", $token, ['counter' => [['metric' => 'web.rate_limited', 'value' => 1,
+                'dimensions' => ['host' => $host, 'reason' => $reason]]]]);
+        }
+        http_response_code(204);
+        exit;
+    }
 }
 
 // ---------- end of a page view: active time and scroll depth ----------
@@ -309,8 +381,6 @@ if (preg_match('/^[A-Z]{2}$/', $geo['country'] ?? '')) {
 $visitor_hash = '';
 $first_today = false;
 if ($ip !== '') {
-    $secret = $config['ip_hash_secret'] ?? hash('sha256', $config['splunk_ingest_token']);
-    $day_key = hash_hmac('sha256', gmdate('Y-m-d'), $secret);
     $visitor_hash = substr(hash_hmac('sha256', "$ip|$ua", $day_key), 0, 16);
 }
 
@@ -431,13 +501,21 @@ if ($is_new && ($scanner !== '' || ($_GET['dnt'] ?? '') !== '1')) {
 $notify = array_map('trim', explode(',', $scanner !== ''
     ? ($config['ha_scanner_hosts'] ?? 'novvicki.pl,www.novvicki.pl,indie-campers.novvicki.pl')
     : ($config['ha_notify_hosts'] ?? 'novvicki.pl,www.novvicki.pl')));
-if ($is_new && !empty($config['ha_webhook_url']) && in_array($host, $notify, true)) {
+// at most LIMIT_NOTIFY per hour; the last one allowed says that the rest of the hour is muted
+$notify_count = 0;
+if ($is_new && !empty($config['ha_webhook_url']) && in_array($host, $notify, true) && $config_dir !== '') {
+    $notify_count = with_limits($limits_file, function (array &$s) {
+        return $s['ha'] = ($s['ha'] ?? 0) + 1;
+    }) ?? 1;
+}
+if ($notify_count >= 1 && $notify_count <= LIMIT_NOTIFY) {
     $ha = curl_init($config['ha_webhook_url']);
     curl_setopt_array($ha, [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($dimensions + ['city' => $geo['city'] ?? '',
             'network' => $geo['network'] ?? '', 'first_today' => $first_today,
-            'scanner' => $scanner !== '', 'scanner_reason' => $scanner]),
+            'scanner' => $scanner !== '', 'scanner_reason' => $scanner,
+            'muted' => $notify_count === LIMIT_NOTIFY]),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT => 4,

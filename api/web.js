@@ -28,7 +28,10 @@
     } catch (e) {}
   };
   // wd: the browser is driven by automation (link scanners); such visits are not counted
-  const base = { host: location.hostname, path: location.pathname.slice(0, 120), wd: navigator.webdriver ? 1 : 0 };
+  // hl: window larger than the screen at normal zoom, impossible outside headless browsers
+  const hl = innerWidth > screen.width + 1 && innerHeight > screen.height + 1 && (window.devicePixelRatio || 1) >= 1;
+  const base = { host: location.hostname, path: location.pathname.slice(0, 120),
+    wd: navigator.webdriver ? 1 : 0, hl: hl ? 1 : 0 };
 
   // ---- view ----
   const isNew = !(session && store(session, "web-session"));

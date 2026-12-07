@@ -1,5 +1,5 @@
 // Shared visit counter for all novvicki.pl sites (novvicki.pl, indie-campers.novvicki.pl,
-// podcast-digest.novvicki.pl and its GitHub Pages copy). Include it on every page:
+// podcast-digest.novvicki.pl and its GitHub Pages copy, polowanie.novvicki.pl). Include it on every page:
 //   <script src="https://novvicki.pl/api/web.js" async></script>
 // and read the total from https://novvicki.pl/api/count.php?host=<location.hostname>.
 //

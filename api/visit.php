@@ -223,7 +223,8 @@ if ($ip !== '' && is_readable("$geo_dir/dbip-city-lite.mmdb")) {
 const SCANNER_NETWORKS = '/OpenDNS|Microsoft|Google|Amazon|Proofpoint|Mimecast|Barracuda|Palo Alto|'
     . 'Forcepoint|Fortinet|Trend ?Micro|Sophos|Kaspersky|Symantec|Broadcom|McAfee|Trellix|Check ?Point|'
     . 'DigitalOcean|Hetzner|Linode|Vultr|Choopa|Constant Company|Oracle|Alibaba|Tencent|Censys|Contabo|'
-    . 'Nazwa\\.pl|home\\.pl|LH\\.pl|cyber_?Folks|Atman|Beyond\\.pl|OVH|Scaleway|Hostinger|IONOS|netcup/i';
+    . 'Nazwa\\.pl|home\\.pl|LH\\.pl|cyber_?Folks|Atman|Beyond\\.pl|OVH|Scaleway|Hostinger|IONOS|netcup|'
+    . 'Facebook|Meta Platforms|LeaseWeb|intercolo/i';
 $scanner = '';
 // a window larger than the screen at normal zoom is impossible in a real browser; headless Chrome
 // reports an 800x600 screen whatever its window size (zooming out lowers pixel_ratio below 1)

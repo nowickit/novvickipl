@@ -21,7 +21,8 @@
 
 const LIMIT_CLICKS = 60;     // counted clicks per IP address per hour; more still redirect, uncounted
 const LIMIT_KEYS = 20000;
-const SOURCES = ['mail', 'fb', 'site', 'rss', 'x'];
+// fb = post FB ze zdjęciem (grafika), fbl = post FB z linkiem (podgląd z YouTube): test A/B od 17.12.2026
+const SOURCES = ['mail', 'fb', 'fbl', 'site', 'rss', 'x'];
 const KINDS = ['start', 'answer', 'thumb', 'moment', 'video'];
 // same list as visit.php: networks of mail/security link checkers and cloud hosts, not people
 const SCANNER_NETWORKS = '/OpenDNS|Microsoft|Google|Amazon|Proofpoint|Mimecast|Barracuda|Palo Alto|'

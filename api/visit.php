@@ -46,6 +46,7 @@ const HOSTS = [
     'podcast-digest.novvicki.pl' => ['index', 'odcinki', 'testy-ab', 'tworcy', 'skrot', 'tytuly'],
     'nowickit.github.io' => ['index', 'odcinki', 'testy-ab', 'tworcy', 'skrot', 'tytuly'],
     'polowanie.novvicki.pl' => ['index'],
+    'splitit.novvicki.pl' => ['index'],
 ];
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {

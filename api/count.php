@@ -17,6 +17,7 @@ const SITES = [
     'podcast-digest.novvicki.pl' => ['hosts' => ['podcast-digest.novvicki.pl', 'nowickit.github.io'],
         'since' => '2026-12-02'],
     'polowanie.novvicki.pl' => ['hosts' => ['polowanie.novvicki.pl'], 'since' => '2026-12-04'],
+    'splitit.novvicki.pl' => ['hosts' => ['splitit.novvicki.pl'], 'since' => '2026-12-21'],
 ];
 
 header('Content-Type: application/json');

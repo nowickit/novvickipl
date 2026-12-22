@@ -12,7 +12,7 @@
 //   event web.session    custom event per new session with the full details (exact screen,
 //                        viewport, time zone, user agent, UTM tags, city, network...). Skipped
 //                        with Do Not Track.
-//   web.scanner_visits   counter, +1 per session of a link scanner (see SCANNER_NETWORKS below);
+//   web.scanner_visits   counter, +1 per session of a link scanner or bot (see the scanners section);
 //   event web.scanner    the same details as web.session. Scanners never touch the counters above.
 //   web.rate_limited     counter, +1 the first time an address goes over a limit in an hour (see LIMIT_*)
 //
@@ -233,10 +233,22 @@ $vw_q = num('vw', 0, 20000);
 $sw_q = num('sw', 0, 20000);
 $impossible = ($_GET['hl'] ?? '') === '1' || ($vw_q && $sw_q && $vw_q > $sw_q + 1
     && (num('vh', 0, 20000) ?? 0) > (num('sh', 0, 20000) ?? 0) + 1 && (num('dpr', 0, 10) ?? 1) >= 1);
+// a browser that claims to be Safari or Firefox (or anything on iOS, where every browser is WebKit)
+// but reports device memory or connection type is Chromium in disguise: neither API exists outside
+// Chromium. Seen 2026-12-22: "Safari 26" with memory_gb 8 and 4g, from China with a New York time zone,
+// referrer www.serpcraft.online. Check now and then that Safari and Firefox still lack both APIs.
+$fake_browser = (in_array($browser, ['safari', 'firefox'], true) || $os === 'ios')
+    && (param('mem', 10) !== '' || param('net', 10) !== '');
+// referrer spam: sites that send bots so that their name shows up in visit reports
+const SPAM_REFERRERS = '/(^|\.)(serpcraft\.online)$/';
 if (($_GET['wd'] ?? '') === '1') {
     $scanner = 'automated browser';
 } elseif ($impossible) {
     $scanner = 'impossible window';
+} elseif ($fake_browser) {
+    $scanner = 'fake browser';
+} elseif (preg_match(SPAM_REFERRERS, strtolower(param('ref', 100)))) {
+    $scanner = 'spam referrer';
 } elseif (($geo['network'] ?? '') !== '' && preg_match(SCANNER_NETWORKS, $geo['network'])) {
     $scanner = 'network';
 }

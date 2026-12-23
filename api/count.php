@@ -18,6 +18,7 @@ const SITES = [
         'since' => '2026-12-02'],
     'polowanie.novvicki.pl' => ['hosts' => ['polowanie.novvicki.pl'], 'since' => '2026-12-04'],
     'splitit.novvicki.pl' => ['hosts' => ['splitit.novvicki.pl'], 'since' => '2026-12-21'],
+    'merdamy.appstash.pl' => ['hosts' => ['merdamy.appstash.pl'], 'since' => '2026-12-23'],
 ];
 
 header('Content-Type: application/json');

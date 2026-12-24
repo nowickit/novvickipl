@@ -49,6 +49,7 @@ const HOSTS = [
     'splitit.novvicki.pl' => ['index'],
     'splitit.appstash.pl' => ['index'],
     'merdamy.appstash.pl' => ['index'],
+    'appstash.pl' => ['index'],
 ];
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {

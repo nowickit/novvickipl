@@ -20,6 +20,7 @@ const SITES = [
     // moved from splitit.novvicki.pl (same folder): one total for both addresses
     'splitit.appstash.pl' => ['hosts' => ['splitit.appstash.pl', 'splitit.novvicki.pl'], 'since' => '2026-12-21'],
     'merdamy.appstash.pl' => ['hosts' => ['merdamy.appstash.pl'], 'since' => '2026-12-23'],
+    'appstash.pl' => ['hosts' => ['appstash.pl'], 'since' => '2026-12-24'],
 ];
 
 header('Content-Type: application/json');

@@ -1,6 +1,6 @@
 // Shared visit counter for all novvicki.pl sites (novvicki.pl, indie-campers.novvicki.pl,
 // podcast-digest.novvicki.pl and its GitHub Pages copy, polowanie.novvicki.pl, splitit.appstash.pl
-// (formerly splitit.novvicki.pl), merdamy.appstash.pl).
+// (formerly splitit.novvicki.pl), merdamy.appstash.pl, appstash.pl).
 // Include it on every page:
 //   <script src="https://novvicki.pl/api/web.js" async></script>
 // and read the total from https://novvicki.pl/api/count.php?host=<location.hostname>.

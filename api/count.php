@@ -21,6 +21,7 @@ const SITES = [
     'splitit.appstash.pl' => ['hosts' => ['splitit.appstash.pl', 'splitit.novvicki.pl'], 'since' => '2026-12-21'],
     'merdamy.appstash.pl' => ['hosts' => ['merdamy.appstash.pl'], 'since' => '2026-12-23'],
     'appstash.pl' => ['hosts' => ['appstash.pl'], 'since' => '2026-12-24'],
+    'dachowy.fun' => ['hosts' => ['dachowy.fun'], 'since' => '2026-12-24'],
 ];
 
 header('Content-Type: application/json');

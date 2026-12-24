@@ -50,6 +50,8 @@ const HOSTS = [
     'splitit.appstash.pl' => ['index'],
     'merdamy.appstash.pl' => ['index'],
     'appstash.pl' => ['index'],
+    'dachowy.fun' => ['index', 'jakie-auto', 'namiot-dachowy', 'na-ktora-strone', 'wilgoc-w-namiocie', 'pierwsza-noc',
+        'gdzie-nocowac', 'regulamin', 'polityka-prywatnosci'],
 ];
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {

@@ -47,6 +47,7 @@ const HOSTS = [
     'nowickit.github.io' => ['index', 'odcinki', 'testy-ab', 'tworcy', 'skrot', 'tytuly'],
     'polowanie.novvicki.pl' => ['index'],
     'splitit.novvicki.pl' => ['index'],
+    'splitit.appstash.pl' => ['index'],
     'merdamy.appstash.pl' => ['index'],
 ];
 
